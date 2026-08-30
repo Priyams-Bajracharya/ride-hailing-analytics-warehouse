@@ -1,14 +1,23 @@
 # Ride-Hailing Analytics Data Warehouse
 
-A data warehouse built from a flat ride-hailing dataset — normalized into a transactional OLTP schema, then modeled into a star schema for analytics, with tooling to validate loader performance at scale.
+An end-to-end data pipeline that takes raw ride-hailing transactional data and turns it into an analytics-ready data warehouse — from OLTP schema design through a full ETL pipeline into a star schema built for reporting.
 
-> **Context:** This project was originally developed as coursework during the Leapfrog Connect Data Engineering bootcamp, in a shared course repository. This repo pulls together my own submitted work into a standalone project. A couple of instructor-provided tools (noted below) are included as-is since they're part of how the project runs.
+## Architecture
 
-## What it does
-- **OLTP normalization** (`sql/oltp_normalization.sql`, my own work): cleaned and normalized the raw `rides.csv` dataset into a **5-table OLTP schema** — `locations`, `drivers`, `passengers`, `payment_methods`, `trips` — including name cleanup and deduplication logic
-- **Star schema design** (`sql/warehouse_schema.sql`, my own work): `fact_trips` plus dimension tables (`dim_date`, `dim_time`, `dim_driver`, `dim_passenger`, `dim_location`, `dim_payment_method`, `dim_promo_code`, `dim_vehicle`)
-- **ETL pipeline** (`etl/`, my own work): extract → transform → quality checks → load, moving data from the OLTP layer into the warehouse
-- **Synthetic data generation** (`etl/generate_synthetic_data.py`) and **scale/index testing** (`etl/load_test_at_scale.py`) — instructor-provided course tooling, included here to reproduce the full pipeline and demonstrate `EXPLAIN ANALYZE`/indexing behavior at up to 1M rows
+**OLTP layer** (`sql/source_oltp_schema.sql`): a normalized (3NF) transactional schema — `locations`, `drivers`, `driver_licenses`, `passengers`, `payment_methods`, `vehicles`, `vehicle_assignments`, `promo_codes`, `trips`, `trip_cancellations`. Normalization avoids update anomalies (e.g. a driver's name lives in exactly one place), which is what an OLTP system is optimized for.
+
+**Warehouse layer** (`sql/warehouse_schema.sql`): a star schema — `fact_trips` at the center, surrounded by dimension tables (`dim_date`, `dim_time`, `dim_driver`, `dim_passenger`, `dim_location`, `dim_payment_method`, `dim_promo_code`, `dim_vehicle`). Denormalized on purpose — analytical queries need to aggregate across millions of rows with few joins, which a normalized OLTP shape is bad at.
+
+**ETL pipeline** (`etl/`):
+1. **Extract** — pulls dimension and trip data from the OLTP layer, with incremental extraction support via a watermark
+2. **Transform** — resolves OLTP natural keys into warehouse surrogate keys, computes derived fields (fare amount, duration, time bucket), and skips/logs rows that fail referential lookups instead of silently loading bad data
+3. **Quality checks** — validates the transformed batch before anything touches the warehouse
+4. **Load** — inserts into `fact_trips` with `ON CONFLICT DO NOTHING` for idempotent re-runs
+
+Also included: a synthetic data generator and a loader/index performance testing tool (`etl/load_test_at_scale.py`), used to validate query performance with `EXPLAIN ANALYZE` as row counts scale up.
+
+## Bug fixed
+The pipeline initially failed on load with a `NOT NULL` constraint violation on `time_key`. The warehouse schema had added `time_key`/`dim_time` after the ETL code was originally written, and the transform/load logic was never updated to match — a schema drift issue. Fixed by computing `time_key` (a 15-minute bucket derived from `requested_at`) in `transform.py` and adding it to the `INSERT` in `load.py`.
 
 ## Structure
 ```
@@ -16,6 +25,7 @@ etl/            ETL pipeline scripts + data generation/scale-testing tools
 sql/            Schema definitions, source data, and query submissions
 docs/           Assignment context
 ```
+
 
 ## Stack
 Python, PostgreSQL, Pandas, Faker
@@ -25,10 +35,8 @@ Python, PostgreSQL, Pandas, Faker
 pip install -r requirements.txt
 cp .env.example .env   # fill in your PostgreSQL credentials
 ```
-1. Apply `sql/oltp_normalization.sql` (or load `sql/rides_source.csv` into a `rides` staging table first, per the script's INSERT logic) to set up the OLTP layer
+1. Apply `sql/source_oltp_schema.sql` to set up the OLTP layer, and load `sql/rides_source.csv` if using the normalization path in `sql/oltp_normalization.sql`
 2. Apply `sql/warehouse_schema.sql` to create the warehouse schema
-3. Run `etl/pipeline.py` to move data through the ETL pipeline
-4. Optionally run `etl/generate_synthetic_data.py` for a larger synthetic dataset, or `etl/load_test_at_scale.py` to test loader/index performance at up to 1M rows
-
-## Credits
-`etl/generate_synthetic_data.py` and `etl/load_test_at_scale.py` were written by the bootcamp instructor as course tooling for generating test data and demonstrating index performance; everything else reflects my own submitted coursework.
+3. Run `etl/generate_synthetic_data.py` to populate the OLTP layer with realistic sample data
+4. Run `etl/pipeline.py --full-reload` to run the full ETL pipeline
+5. Optionally run `etl/load_test_at_scale.py` to test loader/index performance at higher row counts
